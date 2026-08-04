@@ -9,7 +9,7 @@
  */
 
 import { getDb } from "./db";
-import { reclaimStaleRunningJobs } from "./ingest-jobs";
+import { reclaimStaleRunningJobs, runSetupOrFailPending } from "./ingest-jobs";
 import { fetchShopifyCustomerFirstOrderId, fetchShopifyOrders, fetchShopifyProducts, type ShopifyCredentials, type ShopifyOrderRaw } from "./shopify-api";
 
 export interface ShopifyJobResult {
@@ -224,16 +224,19 @@ async function syncProducts(clientId: string, creds: ShopifyCredentials): Promis
 export async function runPendingShopifyJobs(clientId: string): Promise<ShopifyJobResult[]> {
   const db = getDb();
 
-  const cred = await db.selectFrom("client_credentials").select("config").where("client_id", "=", clientId).where("source", "=", "shopify").executeTakeFirst();
-  const config = cred?.config as { domain?: string; accessToken?: string; includedStatuses?: string[] } | undefined;
-  if (!config?.domain || !config.accessToken) {
-    throw new Error("This client has no Shopify store connected yet.");
-  }
-  const creds: ShopifyCredentials = { domain: config.domain, accessToken: config.accessToken };
-  const includedStatuses = config.includedStatuses && config.includedStatuses.length > 0 ? config.includedStatuses : ["paid"];
+  const { creds, includedStatuses, timezone } = await runSetupOrFailPending(clientId, "shopify", async () => {
+    const cred = await db.selectFrom("client_credentials").select("config").where("client_id", "=", clientId).where("source", "=", "shopify").executeTakeFirst();
+    const config = cred?.config as { domain?: string; accessToken?: string; includedStatuses?: string[] } | undefined;
+    if (!config?.domain || !config.accessToken) {
+      throw new Error("This client has no Shopify store connected yet.");
+    }
+    const creds: ShopifyCredentials = { domain: config.domain, accessToken: config.accessToken };
+    const includedStatuses = config.includedStatuses && config.includedStatuses.length > 0 ? config.includedStatuses : ["paid"];
 
-  const client = await db.selectFrom("dim_client").select("timezone").where("client_id", "=", clientId).executeTakeFirst();
-  const timezone = client?.timezone ?? "UTC";
+    const client = await db.selectFrom("dim_client").select("timezone").where("client_id", "=", clientId).executeTakeFirst();
+    const timezone = client?.timezone ?? "UTC";
+    return { creds, includedStatuses, timezone };
+  });
 
   await reclaimStaleRunningJobs(clientId, "shopify");
 
@@ -249,7 +252,7 @@ export async function runPendingShopifyJobs(clientId: string): Promise<ShopifyJo
     .execute();
 
   if (jobs.length > 0) {
-    await syncProducts(clientId, creds);
+    await runSetupOrFailPending(clientId, "shopify", () => syncProducts(clientId, creds));
   }
 
   const results: ShopifyJobResult[] = [];

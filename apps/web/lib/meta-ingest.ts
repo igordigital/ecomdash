@@ -7,7 +7,7 @@
 
 import { getDb } from "./db";
 import { getMetaAccessToken } from "./admin-store";
-import { reclaimStaleRunningJobs } from "./ingest-jobs";
+import { reclaimStaleRunningJobs, runSetupOrFailPending } from "./ingest-jobs";
 import { fetchMetaAdAccountCurrency, fetchMetaAdInsights, type MetaAdInsightRow } from "./meta-reports";
 
 export interface MetaJobResult {
@@ -67,19 +67,22 @@ async function upsertMetaAdDaily(clientId: string, currency: string, date: strin
 export async function runPendingMetaJobs(clientId: string): Promise<MetaJobResult[]> {
   const db = getDb();
 
-  const cred = await db
-    .selectFrom("client_credentials")
-    .select("config")
-    .where("client_id", "=", clientId)
-    .where("source", "=", "meta")
-    .executeTakeFirst();
-  const accountId = (cred?.config as { external_id?: string } | undefined)?.external_id;
-  if (!accountId) throw new Error("This client has no Meta ad account connected yet.");
+  const { accessToken, accountId, currency } = await runSetupOrFailPending(clientId, "meta", async () => {
+    const cred = await db
+      .selectFrom("client_credentials")
+      .select("config")
+      .where("client_id", "=", clientId)
+      .where("source", "=", "meta")
+      .executeTakeFirst();
+    const accountId = (cred?.config as { external_id?: string } | undefined)?.external_id;
+    if (!accountId) throw new Error("This client has no Meta ad account connected yet.");
 
-  const accessToken = await getMetaAccessToken();
-  if (!accessToken) throw new Error("Meta is not connected at the agency level. Connect it on the Integrations page first.");
+    const accessToken = await getMetaAccessToken();
+    if (!accessToken) throw new Error("Meta is not connected at the agency level. Connect it on the Integrations page first.");
 
-  const currency = await fetchMetaAdAccountCurrency(accessToken, accountId);
+    const currency = await fetchMetaAdAccountCurrency(accessToken, accountId);
+    return { accessToken, accountId, currency };
+  });
 
   await reclaimStaleRunningJobs(clientId, "meta");
 

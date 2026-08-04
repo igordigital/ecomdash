@@ -10,7 +10,7 @@
 import { getDb } from "./db";
 import { getGoogleAdsRefreshToken } from "./admin-store";
 import { refreshGoogleAdsAccessToken } from "./google-ads-oauth";
-import { reclaimStaleRunningJobs } from "./ingest-jobs";
+import { reclaimStaleRunningJobs, runSetupOrFailPending } from "./ingest-jobs";
 import { fetchGoogleAdsAccountCurrency, fetchGoogleAdsCampaignReport, type GoogleAdsCampaignReportRow } from "./google-ads-reports";
 
 export interface GoogleAdsJobResult {
@@ -65,20 +65,23 @@ async function upsertGoogleAdsDaily(clientId: string, currency: string, date: st
 export async function runPendingGoogleAdsJobs(clientId: string): Promise<GoogleAdsJobResult[]> {
   const db = getDb();
 
-  const cred = await db
-    .selectFrom("client_credentials")
-    .select("config")
-    .where("client_id", "=", clientId)
-    .where("source", "=", "google-ads")
-    .executeTakeFirst();
-  const customerId = (cred?.config as { external_id?: string } | undefined)?.external_id;
-  if (!customerId) throw new Error("This client has no Google Ads account connected yet.");
+  const { customerId, accessToken, currency } = await runSetupOrFailPending(clientId, "google-ads", async () => {
+    const cred = await db
+      .selectFrom("client_credentials")
+      .select("config")
+      .where("client_id", "=", clientId)
+      .where("source", "=", "google-ads")
+      .executeTakeFirst();
+    const customerId = (cred?.config as { external_id?: string } | undefined)?.external_id;
+    if (!customerId) throw new Error("This client has no Google Ads account connected yet.");
 
-  const refreshToken = await getGoogleAdsRefreshToken();
-  if (!refreshToken) throw new Error("Google Ads is not connected at the agency level. Connect it on the Integrations page first.");
-  const { accessToken } = await refreshGoogleAdsAccessToken(refreshToken);
+    const refreshToken = await getGoogleAdsRefreshToken();
+    if (!refreshToken) throw new Error("Google Ads is not connected at the agency level. Connect it on the Integrations page first.");
+    const { accessToken } = await refreshGoogleAdsAccessToken(refreshToken);
 
-  const currency = await fetchGoogleAdsAccountCurrency(accessToken, customerId);
+    const currency = await fetchGoogleAdsAccountCurrency(accessToken, customerId);
+    return { customerId, accessToken, currency };
+  });
 
   await reclaimStaleRunningJobs(clientId, "google-ads");
 

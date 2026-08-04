@@ -10,7 +10,7 @@
  */
 
 import { getDb } from "./db";
-import { reclaimStaleRunningJobs } from "./ingest-jobs";
+import { reclaimStaleRunningJobs, runSetupOrFailPending } from "./ingest-jobs";
 import { fetchWooCustomerFirstOrderId, fetchWooOrders, fetchWooProducts, type WooCredentials, type WooOrderRaw } from "./woo-api";
 
 export interface WooJobResult {
@@ -227,16 +227,19 @@ async function syncProducts(clientId: string, creds: WooCredentials): Promise<vo
 export async function runPendingWooJobs(clientId: string): Promise<WooJobResult[]> {
   const db = getDb();
 
-  const cred = await db.selectFrom("client_credentials").select("config").where("client_id", "=", clientId).where("source", "=", "woo").executeTakeFirst();
-  const config = cred?.config as { domain?: string; consumerKey?: string; consumerSecret?: string; includedStatuses?: string[] } | undefined;
-  if (!config?.domain || !config.consumerKey || !config.consumerSecret) {
-    throw new Error("This client has no WooCommerce store connected yet.");
-  }
-  const creds: WooCredentials = { siteUrl: config.domain, consumerKey: config.consumerKey, consumerSecret: config.consumerSecret };
-  const includedStatuses = config.includedStatuses && config.includedStatuses.length > 0 ? config.includedStatuses : ["completed", "processing"];
+  const { creds, includedStatuses, timezone } = await runSetupOrFailPending(clientId, "woo", async () => {
+    const cred = await db.selectFrom("client_credentials").select("config").where("client_id", "=", clientId).where("source", "=", "woo").executeTakeFirst();
+    const config = cred?.config as { domain?: string; consumerKey?: string; consumerSecret?: string; includedStatuses?: string[] } | undefined;
+    if (!config?.domain || !config.consumerKey || !config.consumerSecret) {
+      throw new Error("This client has no WooCommerce store connected yet.");
+    }
+    const creds: WooCredentials = { siteUrl: config.domain, consumerKey: config.consumerKey, consumerSecret: config.consumerSecret };
+    const includedStatuses = config.includedStatuses && config.includedStatuses.length > 0 ? config.includedStatuses : ["completed", "processing"];
 
-  const client = await db.selectFrom("dim_client").select("timezone").where("client_id", "=", clientId).executeTakeFirst();
-  const timezone = client?.timezone ?? "UTC";
+    const client = await db.selectFrom("dim_client").select("timezone").where("client_id", "=", clientId).executeTakeFirst();
+    const timezone = client?.timezone ?? "UTC";
+    return { creds, includedStatuses, timezone };
+  });
 
   await reclaimStaleRunningJobs(clientId, "woo");
 
@@ -252,7 +255,7 @@ export async function runPendingWooJobs(clientId: string): Promise<WooJobResult[
     .execute();
 
   if (jobs.length > 0) {
-    await syncProducts(clientId, creds);
+    await runSetupOrFailPending(clientId, "woo", () => syncProducts(clientId, creds));
   }
 
   const results: WooJobResult[] = [];

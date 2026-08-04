@@ -10,7 +10,7 @@
 import { getDb } from "./db";
 import { getGa4RefreshToken } from "./admin-store";
 import { refreshGa4AccessToken } from "./ga4-oauth";
-import { reclaimStaleRunningJobs } from "./ingest-jobs";
+import { reclaimStaleRunningJobs, runSetupOrFailPending } from "./ingest-jobs";
 import {
   fetchGa4CampaignReport,
   fetchGa4ContentReport,
@@ -137,18 +137,21 @@ async function upsertGa4Content(clientId: string, rows: Ga4ContentReportRow[]): 
 export async function runPendingGa4Jobs(clientId: string): Promise<Ga4JobResult[]> {
   const db = getDb();
 
-  const cred = await db
-    .selectFrom("client_credentials")
-    .select("config")
-    .where("client_id", "=", clientId)
-    .where("source", "=", "ga4")
-    .executeTakeFirst();
-  const propertyId = (cred?.config as { external_id?: string } | undefined)?.external_id;
-  if (!propertyId) throw new Error("This client has no GA4 property connected yet.");
+  const { propertyId, accessToken } = await runSetupOrFailPending(clientId, "ga4", async () => {
+    const cred = await db
+      .selectFrom("client_credentials")
+      .select("config")
+      .where("client_id", "=", clientId)
+      .where("source", "=", "ga4")
+      .executeTakeFirst();
+    const propertyId = (cred?.config as { external_id?: string } | undefined)?.external_id;
+    if (!propertyId) throw new Error("This client has no GA4 property connected yet.");
 
-  const refreshToken = await getGa4RefreshToken();
-  if (!refreshToken) throw new Error("GA4 is not connected at the agency level. Connect it on the Integrations page first.");
-  const { accessToken } = await refreshGa4AccessToken(refreshToken);
+    const refreshToken = await getGa4RefreshToken();
+    if (!refreshToken) throw new Error("GA4 is not connected at the agency level. Connect it on the Integrations page first.");
+    const { accessToken } = await refreshGa4AccessToken(refreshToken);
+    return { propertyId, accessToken };
+  });
 
   await reclaimStaleRunningJobs(clientId, "ga4");
 

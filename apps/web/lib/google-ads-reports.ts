@@ -96,6 +96,30 @@ interface CampaignImpressionShareRow {
   metrics?: { searchImpressionShare?: number };
 }
 
+interface CampaignTotalRow {
+  campaign: { id: string; name: string };
+  metrics?: { costMicros?: string; impressions?: string; clicks?: string; conversions?: number; conversionsValue?: number };
+}
+
+/**
+ * Performance Max campaigns (and potentially other campaign types Google
+ * Ads doesn't expose via ad_group in the future) have no ad_group resource
+ * at all -- they're built from asset_groups instead, so the ad_group query
+ * below structurally never returns a row for them, not a zero-valued one.
+ * Confirmed against a real account: 3 active PMax campaigns accounted for
+ * 84% of a day's real spend, all silently absent from the ad_group-grain
+ * pull. Campaign-grain totals always cover every campaign type regardless
+ * of ad_group support, so this is queried in parallel and used to fill in
+ * whatever the ad_group query missed.
+ */
+async function fetchCampaignTotals(accessToken: string, customerId: string, date: string): Promise<CampaignTotalRow[]> {
+  return gaqlSearch<CampaignTotalRow>(
+    accessToken,
+    customerId,
+    `SELECT campaign.id, campaign.name, metrics.cost_micros, metrics.impressions, metrics.clicks, metrics.conversions, metrics.conversions_value FROM campaign WHERE segments.date = '${date}'`,
+  );
+}
+
 /** search_impression_share only exists on the campaign resource (Search campaigns only), not ad_group -- fetched separately and merged in by campaign id. */
 async function fetchImpressionShareByCampaign(accessToken: string, customerId: string, date: string): Promise<Map<string, number>> {
   const rows = await gaqlSearch<CampaignImpressionShareRow>(
@@ -113,16 +137,17 @@ async function fetchImpressionShareByCampaign(accessToken: string, customerId: s
 }
 
 export async function fetchGoogleAdsCampaignReport(accessToken: string, customerId: string, date: string): Promise<GoogleAdsCampaignReportRow[]> {
-  const [adGroupRows, impressionShareByCampaign] = await Promise.all([
+  const [adGroupRows, campaignTotalRows, impressionShareByCampaign] = await Promise.all([
     gaqlSearch<AdGroupRow>(
       accessToken,
       customerId,
       `SELECT campaign.id, campaign.name, ad_group.id, ad_group.name, metrics.cost_micros, metrics.impressions, metrics.clicks, metrics.conversions, metrics.conversions_value, segments.date FROM ad_group WHERE segments.date = '${date}'`,
     ),
+    fetchCampaignTotals(accessToken, customerId, date),
     fetchImpressionShareByCampaign(accessToken, customerId, date),
   ]);
 
-  return adGroupRows.map((r) => ({
+  const adGroupGrainRows = adGroupRows.map((r) => ({
     date: r.segments.date,
     campaignId: r.campaign.id,
     campaignName: r.campaign.name,
@@ -135,4 +160,26 @@ export async function fetchGoogleAdsCampaignReport(accessToken: string, customer
     conversionValue: r.metrics?.conversionsValue ?? 0,
     impressionShare: impressionShareByCampaign.get(r.campaign.id) ?? null,
   }));
+
+  // Campaigns absent from adGroupRows entirely (Performance Max, and any future ad-group-less
+  // type) get a single synthetic row per campaign instead -- adGroupId/Name '' matches the
+  // existing ad_id/ad_name '' convention already used for this platform's schema grain.
+  const campaignIdsWithAdGroupRows = new Set(adGroupRows.map((r) => r.campaign.id));
+  const campaignOnlyRows = campaignTotalRows
+    .filter((r) => !campaignIdsWithAdGroupRows.has(r.campaign.id))
+    .map((r) => ({
+      date,
+      campaignId: r.campaign.id,
+      campaignName: r.campaign.name,
+      adGroupId: "",
+      adGroupName: "",
+      spend: Number(r.metrics?.costMicros ?? 0) / 1_000_000,
+      impressions: Number(r.metrics?.impressions ?? 0),
+      clicks: Number(r.metrics?.clicks ?? 0),
+      conversions: r.metrics?.conversions ?? 0,
+      conversionValue: r.metrics?.conversionsValue ?? 0,
+      impressionShare: impressionShareByCampaign.get(r.campaign.id) ?? null,
+    }));
+
+  return [...adGroupGrainRows, ...campaignOnlyRows];
 }

@@ -197,15 +197,23 @@ function mapStockStatus(v: { inventory_quantity: number | null; inventory_manage
 async function syncProducts(clientId: string, creds: ShopifyCredentials): Promise<void> {
   const products = await fetchShopifyProducts(creds);
   if (products.length === 0) return;
-  const rows = products.flatMap((p) =>
-    p.variants.map((v) => ({
-      client_id: clientId,
-      sku: v.sku && v.sku.trim() ? v.sku.trim() : `shopify-${v.id}`,
-      name: p.variants.length > 1 ? `${p.title}` : p.title,
-      price: parseMoney(v.price),
-      stock_status: mapStockStatus(v),
-    })),
-  );
+  // Deduped by sku, last one wins -- same reasoning as woo-ingest.ts's syncProducts: a single
+  // INSERT...ON CONFLICT batch can't affect the same row twice, and two variants (even across
+  // different products) sharing a merchant-entered SKU is real store data, not hypothetical.
+  const bySku = new Map<string, { client_id: string; sku: string; name: string; price: number | null; stock_status: "in_stock" | "low_stock" | "out_of_stock" }>();
+  for (const p of products) {
+    for (const v of p.variants) {
+      const sku = v.sku && v.sku.trim() ? v.sku.trim() : `shopify-${v.id}`;
+      bySku.set(sku, {
+        client_id: clientId,
+        sku,
+        name: p.variants.length > 1 ? `${p.title}` : p.title,
+        price: parseMoney(v.price),
+        stock_status: mapStockStatus(v),
+      });
+    }
+  }
+  const rows = [...bySku.values()];
   await getDb()
     .insertInto("dim_product")
     .values(rows)

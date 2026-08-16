@@ -202,13 +202,22 @@ function mapStockStatus(p: { stock_status: string; manage_stock: boolean; stock_
 async function syncProducts(clientId: string, creds: WooCredentials): Promise<void> {
   const products = await fetchWooProducts(creds);
   if (products.length === 0) return;
-  const rows = products.map((p) => ({
-    client_id: clientId,
-    sku: p.sku && p.sku.trim() ? p.sku.trim() : `woo-${p.id}`,
-    name: p.name,
-    price: parseMoney(p.price) ?? parseMoney(p.regular_price),
-    stock_status: mapStockStatus(p),
-  }));
+  // Deduped by sku, last one wins: a single INSERT...ON CONFLICT batch can't affect the same
+  // row twice (Postgres error, not a Woo error), which real store data can trigger -- two
+  // distinct products sharing a merchant-entered SKU, or the catalog changing mid-pagination.
+  // Root cause of a real incident where this crashed the whole run before any day even started.
+  const bySku = new Map<string, { client_id: string; sku: string; name: string; price: number | null; stock_status: "in_stock" | "low_stock" | "out_of_stock" }>();
+  for (const p of products) {
+    const sku = p.sku && p.sku.trim() ? p.sku.trim() : `woo-${p.id}`;
+    bySku.set(sku, {
+      client_id: clientId,
+      sku,
+      name: p.name,
+      price: parseMoney(p.price) ?? parseMoney(p.regular_price),
+      stock_status: mapStockStatus(p),
+    });
+  }
+  const rows = [...bySku.values()];
   await getDb()
     .insertInto("dim_product")
     .values(rows)

@@ -79,7 +79,13 @@ export default async function IntegrationsPage({
         </div>
       ) : null}
 
-      {metaExpiringSoon ? (
+      {metaDaysLeft !== null && metaDaysLeft < 0 ? (
+        <div className="mb-4 rounded border border-red-900/60 bg-red-950/20 p-3 text-xs text-red-300">
+          Meta&apos;s connection expired {Math.abs(metaDaysLeft)} day{Math.abs(metaDaysLeft) === 1 ? "" : "s"} ago.
+          Daily Meta syncs fail until you reconnect below, and Meta can also invalidate a token earlier than its
+          expiry date (for example after a password change), so check Admin &rarr; Logs if Meta data looks stale.
+        </div>
+      ) : metaExpiringSoon ? (
         <div className="mb-4 rounded border border-amber-900/60 bg-amber-950/20 p-3 text-xs text-amber-300">
           Meta&apos;s connection expires in {metaDaysLeft} day{metaDaysLeft === 1 ? "" : "s"} — Meta tokens don&apos;t
           renew silently. Reconnect below before it lapses.

@@ -8,11 +8,7 @@
  * that MCC, not the MCC itself.
  */
 
-import { normalizedMccId } from "./google-ads-oauth";
-
-// Keep in sync with lib/google-ads-oauth.ts's API_VERSION -- see the comment there.
-const API_VERSION = "v22";
-const API_BASE = `https://googleads.googleapis.com/${API_VERSION}`;
+import { API_BASE, normalizedMccId } from "./google-ads-oauth";
 
 function requireDeveloperToken(): string {
   const token = process.env.GOOGLE_ADS_DEVELOPER_TOKEN;

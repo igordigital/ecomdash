@@ -18,11 +18,20 @@ export { fetchGoogleEmail };
 
 const GOOGLE_ADS_SCOPE = "openid email https://www.googleapis.com/auth/adwords";
 const CALLBACK_PATH = "/api/admin/integrations/google-ads/callback";
-// Google sunsets an API version roughly a year after release, with no warning here beyond
-// a 404 (not a JSON error). v19 was already gone by 2026-07; confirmed v22 is live via a
-// direct curl before bumping to it (401 on a dummy token = routable, vs 404 = doesn't exist).
-const API_VERSION = "v22";
-const API_BASE = `https://googleads.googleapis.com/${API_VERSION}`;
+// Single source of truth for the Google Ads API version (google-ads-reports.ts imports this).
+//
+// Google sunsets each API version roughly a year after release, and this has now broken the
+// connector twice with no warning beyond the failure itself:
+//   - v19 (2026-07): a bare HTML 404, since the version no longer routed at all.
+//   - v22 (2026-10): a 400 INVALID_ARGUMENT / UNSUPPORTED_VERSION, "Version v22 is deprecated.
+//     Requests to this version will be blocked." Every daily sync failed from Oct 20 until it
+//     was noticed in December.
+// To pick the next version, DO NOT probe with a dummy token: a deprecated-but-blocked version
+// still looks routable (401) that way. Send one real authenticated query to each candidate
+// (v23..v28) and take the newest that returns 200; a nonexistent version is a 404.
+// As of 2026-12-06: v22 blocked, v23-v26 live, v27+ nonexistent.
+export const API_VERSION = "v26";
+export const API_BASE = `https://googleads.googleapis.com/${API_VERSION}`;
 
 function getClientCredentials(): { clientId: string; clientSecret: string } {
   const clientId = process.env.GOOGLE_OAUTH_CLIENT_ID;

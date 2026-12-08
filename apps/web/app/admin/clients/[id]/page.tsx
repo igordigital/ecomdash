@@ -10,10 +10,13 @@ import {
   StoreConnectControl,
 } from "@/components/admin/row-actions";
 import { BackfillForm, type BackfillSourceRow } from "@/components/admin/backfill-form";
+import { ReportControl } from "@/components/admin/report-control";
 import { Card } from "@/components/ui";
 import { getClient, getClientBackfillSummary, getGa4Properties, getGoogleAccounts, getMetaAccounts, getUsers } from "@/lib/admin-store";
 import { addDays } from "@/lib/range";
 import { getLatestDate } from "@/lib/dashboard-data";
+import { getAgencyRecipients, getReportSettings } from "@/lib/daily-report-runner";
+import { missingMailConfig } from "@/lib/sendgrid";
 
 export default async function ClientDetailPage({ params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;
@@ -27,6 +30,8 @@ export default async function ClientDetailPage({ params }: { params: Promise<{ i
   if (!client) notFound();
 
   const clientUsers = users.filter((u) => u.clientId === client.id);
+  const reportSettings = await getReportSettings(client.id);
+  const agencyRecipients = await getAgencyRecipients();
 
   const latestDate = getLatestDate(client.timezone);
   const sourceRows: BackfillSourceRow[] = [
@@ -151,6 +156,20 @@ export default async function ClientDetailPage({ params }: { params: Promise<{ i
           subtitle="Flat recurring budget, applied to every month until changed. Drives the client dashboard's Run rate budget card (month-to-date spend vs. budget)."
         >
           <BudgetControl clientId={client.id} currentBudget={client.monthlyBudget} />
+        </Card>
+      </div>
+
+      <div className="mt-4">
+        <Card
+          title="Daily email report"
+          subtitle="Yesterday's numbers, emailed after the daily sync. Your copy is sent for every active client. The client's copy is held back whenever data is missing."
+        >
+          <ReportControl
+            clientId={client.id}
+            settings={reportSettings}
+            agencyRecipients={agencyRecipients}
+            missingConfig={missingMailConfig()}
+          />
         </Card>
       </div>
 

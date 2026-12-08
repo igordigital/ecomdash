@@ -1,0 +1,305 @@
+/**
+ * Everything one client's daily email needs, for that client's own latest
+ * complete day. Money and ratios come from the same dashboard-data functions
+ * the dashboard renders, so the email and the screen can't disagree.
+ *
+ * Queries run one after another on purpose: Supabase's session pooler has a
+ * low connection cap, and a report is not latency sensitive.
+ */
+
+import { sql } from "kysely";
+import { getAgencyIntegrations, getMetaAccessToken, type AdminClient } from "./admin-store";
+import {
+  getLatestDate,
+  getMerSeries,
+  getNetworkKpis,
+  getRunRate,
+  getStoreKpis,
+  getTrafficEcommerceSummary,
+  type RunRate,
+} from "./dashboard-data";
+import { getDb } from "./db";
+import { fetchMetaAdAccountTimezone } from "./meta-reports";
+import { addDays, type ResolvedRange } from "./range";
+
+export interface Compared {
+  value: number | null;
+  /** Same weekday one week earlier: the fair comparison when weekdays differ a lot. */
+  lastWeek: number | null;
+  /** Daily average of the 7 days before the report date. */
+  avg7: number | null;
+}
+
+export interface ReportChannel {
+  name: "Meta" | "Google Ads";
+  spend: number;
+  spendLastWeek: number;
+  clicks: number;
+  cpc: number;
+}
+
+export interface ReportDay {
+  date: string;
+  spend: number;
+  revenue: number | null;
+  orders: number | null;
+}
+
+export interface ReportModel {
+  clientName: string;
+  currency: string;
+  date: string;
+  hasStore: boolean;
+  headline: {
+    spend: Compared;
+    revenue: Compared;
+    orders: Compared;
+    aov: Compared;
+    mer: Compared;
+  };
+  channels: ReportChannel[];
+  /** GA4 website sessions. Traffic only: no revenue or purchase figure from GA4 or an ad platform is ever reported. */
+  sessions: Compared | null;
+  week: ReportDay[];
+  monthToDate: { spend: number; revenue: number | null; mer: number | null; runRate: RunRate };
+  topProducts: { name: string; units: number; revenue: number }[];
+  /** Missing data that makes the numbers wrong. While non-empty, the client's copy is held. */
+  blocking: string[];
+  /** Things worth the agency's attention that don't stop the send. Never shown to the client. */
+  notes: string[];
+  /** False when GA4 clearly disagrees with the store; the client copy then omits sessions. */
+  siteReliable: boolean;
+}
+
+const SOURCE_NAMES: Record<string, string> = {
+  ga4: "GA4",
+  meta: "Meta",
+  "google-ads": "Google Ads",
+  woo: "WooCommerce",
+  shopify: "Shopify",
+};
+
+const span = (start: string, end: string, days: number): ResolvedRange => ({
+  key: "custom",
+  days,
+  start,
+  end,
+  label: "",
+  compareLabel: "",
+});
+
+const ratio = (a: number, b: number): number | null => (b > 0 ? a / b : null);
+const sum = (values: number[]): number => values.reduce((s, v) => s + v, 0);
+
+const shortDate = (date: string) =>
+  new Date(`${date}T00:00:00Z`).toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
+
+/**
+ * A source/day is a problem when no pull for it ever succeeded. For the
+ * report date itself that includes "never attempted"; for older days only a
+ * recorded attempt counts, so a client connected mid-month isn't flagged for
+ * days nobody ever asked for.
+ */
+async function findDataGaps(client: AdminClient, windowStart: string, date: string): Promise<string[]> {
+  const problems: string[] = [];
+  const connections: [string, { status: string } | null][] = [
+    ["ga4", client.ga4],
+    ["meta", client.meta],
+    ["google-ads", client.google],
+    [client.store?.type === "shopify" ? "shopify" : "woo", client.store],
+  ];
+
+  const { rows } = await sql<{ source: string; date: string; ok: boolean; last_error: string | null }>`
+    select source, date::text as date,
+      bool_or(status = 'succeeded') as ok,
+      max(last_error) as last_error
+    from ingest_jobs
+    where client_id = ${client.id}::uuid and date between ${windowStart}::date and ${date}::date
+    group by source, date
+    order by source, date
+  `.execute(getDb());
+
+  for (const [source, connection] of connections) {
+    if (!connection) continue;
+    const name = SOURCE_NAMES[source]!;
+    if (connection.status !== "connected") {
+      problems.push(`${name} needs to be reconnected.`);
+      continue;
+    }
+    const mine = rows.filter((r) => r.source === source);
+    const latest = mine.find((r) => r.date === date);
+    if (!latest?.ok) {
+      const reason = latest?.last_error ? `: ${latest.last_error.slice(0, 160)}` : latest ? "" : ": no pull was run";
+      problems.push(`${name} has no data for ${shortDate(date)}${reason}`);
+    }
+    const older = mine.filter((r) => r.date !== date && !r.ok).map((r) => shortDate(r.date));
+    if (older.length > 0) problems.push(`${name} is missing earlier days this report counts: ${older.join(", ")}.`);
+  }
+  return problems;
+}
+
+/**
+ * An ad account reports days in its own timezone, which can be hours behind
+ * the client's. A pull that ran before that day ended stored only part of the
+ * spend, which would understate spend and overstate MER.
+ */
+async function findUnfinishedMetaDay(client: AdminClient, date: string): Promise<string | null> {
+  if (client.meta?.status !== "connected") return null;
+  const accessToken = await getMetaAccessToken();
+  if (!accessToken) return null;
+  const timezone = await fetchMetaAdAccountTimezone(accessToken, client.meta.accountId).catch(() => null);
+  if (!timezone) return null;
+
+  const { rows } = await sql<{ finished_at: Date | null }>`
+    select max(finished_at) as finished_at from ingest_jobs
+    where client_id = ${client.id}::uuid and source = 'meta' and date = ${date}::date and status = 'succeeded'
+  `.execute(getDb());
+  const pulledAt = rows[0]?.finished_at;
+  if (!pulledAt) return null; // Already reported as a missing day.
+
+  const pulledOn = new Intl.DateTimeFormat("en-CA", { timeZone: timezone }).format(new Date(pulledAt));
+  if (pulledOn > date) return null;
+  return `Meta spend for ${shortDate(date)} is partial: the ad account runs on ${timezone} time and that day had not ended when it was pulled. Pull Meta again, or schedule the daily sync later.`;
+}
+
+/** Store line items are per size/colour variation ("Model - 42-5"); drop that suffix so one model counts once. */
+const baseProductName = (name: string) => name.replace(/\s+-\s+(?:(?!\s-\s).)*$/, "").trim() || name;
+
+async function topProductsFor(clientId: string, date: string) {
+  const { rows } = await sql<{ product_name: string; units: string; revenue: string }>`
+    select product_name, sum(units) as units, sum(revenue) as revenue
+    from fact_order_items
+    where client_id = ${clientId}::uuid and order_date = ${date}::date
+    group by product_name
+  `.execute(getDb());
+
+  const byModel = new Map<string, { name: string; units: number; revenue: number }>();
+  for (const row of rows) {
+    const name = baseProductName(row.product_name);
+    const entry = byModel.get(name) ?? { name, units: 0, revenue: 0 };
+    entry.units += Number(row.units);
+    entry.revenue += Number(row.revenue);
+    byModel.set(name, entry);
+  }
+  return [...byModel.values()].sort((a, b) => b.revenue - a.revenue).slice(0, 5);
+}
+
+export async function buildReport(client: AdminClient): Promise<ReportModel> {
+  const date = getLatestDate(client.timezone);
+  const lastWeekDate = addDays(date, -7);
+  const monthStart = `${date.slice(0, 7)}-01`;
+  const monthDays = Number(date.slice(8, 10));
+  const hasStore = client.store !== null;
+
+  // Eight days: the report date plus the 7 before it, which covers both comparisons.
+  const eight = span(lastWeekDate, date, 8);
+  const money = await getMerSeries(client.id, eight);
+  const store = hasStore ? (await getStoreKpis(client.id, eight)).daily : [];
+
+  const days: ReportDay[] = money.map((m) => ({
+    date: m.date,
+    spend: m.metaSpend + m.googleSpend,
+    revenue: hasStore ? m.revenue : null,
+    orders: hasStore ? (store.find((s) => s.date === m.date)?.orders ?? 0) : null,
+  }));
+  const today = days.find((d) => d.date === date)!;
+  const lastWeek = days.find((d) => d.date === lastWeekDate)!;
+  const prior = days.filter((d) => d.date < date);
+
+  const priorSpend = sum(prior.map((d) => d.spend));
+  const priorRevenue = sum(prior.map((d) => d.revenue ?? 0));
+  const priorOrders = sum(prior.map((d) => d.orders ?? 0));
+  const compared = (pick: (d: ReportDay) => number | null, avg7: number | null): Compared => ({
+    value: pick(today),
+    lastWeek: pick(lastWeek),
+    avg7,
+  });
+  const onlyStore = (n: number | null) => (hasStore ? n : null);
+
+  const headline = {
+    spend: compared((d) => d.spend, priorSpend / 7),
+    revenue: compared((d) => d.revenue, onlyStore(priorRevenue / 7)),
+    orders: compared((d) => d.orders, onlyStore(priorOrders / 7)),
+    aov: compared((d) => (hasStore ? ratio(d.revenue ?? 0, d.orders ?? 0) : null), onlyStore(ratio(priorRevenue, priorOrders))),
+    mer: compared((d) => (hasStore ? ratio(d.revenue ?? 0, d.spend) : null), onlyStore(ratio(priorRevenue, priorSpend))),
+  };
+
+  const channels: ReportChannel[] = [];
+  for (const [platform, name, connection] of [
+    ["meta", "Meta", client.meta],
+    ["google", "Google Ads", client.google],
+  ] as const) {
+    if (!connection) continue;
+    const { cur } = await getNetworkKpis(client.id, platform, span(date, date, 1));
+    const weekAgo = money.find((m) => m.date === lastWeekDate)!;
+    channels.push({
+      name,
+      spend: cur.spend,
+      spendLastWeek: platform === "meta" ? weekAgo.metaSpend : weekAgo.googleSpend,
+      clicks: cur.clicks,
+      cpc: cur.cpc,
+    });
+  }
+
+  let sessions: Compared | null = null;
+  let siteReliable = true;
+  const notes: string[] = [];
+  if (client.ga4) {
+    const day = await getTrafficEcommerceSummary(client.id, span(date, date, 1));
+    const week = await getTrafficEcommerceSummary(client.id, span(lastWeekDate, lastWeekDate, 1));
+    const before = await getTrafficEcommerceSummary(client.id, span(lastWeekDate, addDays(date, -1), 7));
+    sessions = { value: day.sessions, lastWeek: week.sessions, avg7: before.sessions / 7 };
+    // GA4 purchases are never reported; they are only used here as a tracking health check.
+    const ga4Purchases = before.transactions + day.transactions;
+    const storeOrders = priorOrders + (today.orders ?? 0);
+    if (hasStore && storeOrders >= 20 && ga4Purchases < storeOrders * 0.2) {
+      siteReliable = false;
+      notes.push(
+        `GA4 recorded ${ga4Purchases} purchases over 8 days against ${storeOrders} store orders. Check the GA4 tracking. Sessions are left out of the client's copy.`,
+      );
+    }
+  }
+
+  const runRate = await getRunRate(client.id);
+  const mtdRevenue = hasStore ? (await getStoreKpis(client.id, span(monthStart, date, monthDays))).cur.revenue : null;
+  const mtdSpend = runRate.total.monthToDateSpend;
+
+  const blocking = await findDataGaps(client, monthStart < lastWeekDate ? monthStart : lastWeekDate, date);
+  const unfinished = await findUnfinishedMetaDay(client, date);
+  if (unfinished) blocking.push(unfinished);
+
+  if (!runRate.budget) notes.push("No monthly ad budget is set, so budget pacing is not shown.");
+  if (!hasStore) notes.push("No store is connected, so this report has no revenue, orders or MER.");
+  if (client.meta) {
+    const { meta } = await getAgencyIntegrations();
+    const daysLeft = meta.expiresAt ? Math.ceil((new Date(meta.expiresAt).getTime() - Date.now()) / 86_400_000) : null;
+    if (daysLeft !== null && daysLeft <= 14) {
+      notes.push(
+        daysLeft < 0
+          ? "The Meta connection has expired. Reconnect it on Admin → Integrations."
+          : `The Meta connection expires in ${daysLeft} day(s). Reconnect it on Admin → Integrations.`,
+      );
+    }
+  }
+
+  return {
+    clientName: client.name,
+    currency: client.currency,
+    date,
+    hasStore,
+    headline,
+    channels,
+    sessions,
+    week: days.filter((d) => d.date > lastWeekDate),
+    monthToDate: {
+      spend: mtdSpend,
+      revenue: mtdRevenue,
+      mer: mtdRevenue === null ? null : ratio(mtdRevenue, mtdSpend),
+      runRate,
+    },
+    topProducts: hasStore ? await topProductsFor(client.id, date) : [],
+    blocking,
+    notes,
+    siteReliable,
+  };
+}

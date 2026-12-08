@@ -26,6 +26,18 @@ export interface DimClientTable {
   archived_at: Timestamp | null;
   created_at: Generated<Timestamp>;
   monthly_ad_budget: Numeric | null;
+  report_enabled: Generated<boolean>;
+  report_recipients: Generated<string[]>;
+}
+
+export interface ReportSendTable {
+  client_id: string;
+  report_date: string;
+  recipient: string;
+  status: "sending" | "sent" | "failed" | "held";
+  error: string | null;
+  sent_at: Timestamp | null;
+  updated_at: Generated<Timestamp>;
 }
 
 export interface AppUserTable {
@@ -267,6 +279,7 @@ export interface Database {
   mart_mer_rolling: MartMerRollingTable;
   mart_campaign_health: MartCampaignHealthTable;
   mart_anomalies: MartAnomaliesTable;
+  report_sends: ReportSendTable;
 }
 
 declare global {

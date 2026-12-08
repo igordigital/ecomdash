@@ -35,21 +35,24 @@ interface InsightsResponse {
 }
 
 /**
- * Meta's action_type taxonomy varies a lot by account (omni_purchase,
- * offsite_conversion.fb_pixel_purchase, onsite_web_purchase, custom pixel
- * names, etc.) depending on how the client's conversions are tracked.
- * Substring matching is deliberately broad rather than an exact allowlist,
- * since a narrower list silently under-counts on accounts using a naming
- * variant we didn't anticipate; the tradeoff is a small over-count risk on
- * oddly-named custom events, which is the safer failure mode here.
+ * Meta lists the SAME conversion under many action_type names at once
+ * (omni_purchase, purchase, offsite_conversion.fb_pixel_purchase,
+ * onsite_web_purchase, ...), so these must never be added together: doing
+ * that reported a 46x ROAS on a day Meta's own purchase_roas was 8x.
+ * Take one canonical name; accounts without any of them fall back to the
+ * largest matching variant, which still counts each conversion once.
  */
-function sumActions(actions: MetaAction[] | undefined, matches: (type: string) => boolean): number {
+function countAction(actions: MetaAction[] | undefined, preferred: string[], keyword: string): number {
   if (!actions) return 0;
-  return actions.filter((a) => matches(a.action_type.toLowerCase())).reduce((s, a) => s + Number(a.value ?? 0), 0);
+  for (const type of preferred) {
+    const match = actions.find((a) => a.action_type === type);
+    if (match) return Number(match.value ?? 0);
+  }
+  return Math.max(0, ...actions.filter((a) => a.action_type.toLowerCase().includes(keyword)).map((a) => Number(a.value ?? 0)));
 }
-const isPurchase = (t: string) => t.includes("purchase");
-const isAddToCart = (t: string) => t.includes("add_to_cart");
-const isInitiateCheckout = (t: string) => t.includes("initiate_checkout") || t.includes("initiated_checkout");
+const PURCHASE = ["omni_purchase", "purchase", "offsite_conversion.fb_pixel_purchase"];
+const ADD_TO_CART = ["omni_add_to_cart", "add_to_cart", "offsite_conversion.fb_pixel_add_to_cart"];
+const CHECKOUT = ["omni_initiated_checkout", "initiate_checkout", "offsite_conversion.fb_pixel_initiate_checkout"];
 
 export interface MetaAdInsightRow {
   campaignId: string;
@@ -91,10 +94,10 @@ export async function fetchMetaAdInsights(accessToken: string, accountId: string
         impressions: Number(r.impressions ?? 0),
         clicks: Number(r.clicks ?? 0),
         reach: Number(r.reach ?? 0),
-        purchases: sumActions(r.actions, isPurchase),
-        purchaseValue: sumActions(r.action_values, isPurchase),
-        addToCarts: sumActions(r.actions, isAddToCart),
-        checkoutsInitiated: sumActions(r.actions, isInitiateCheckout),
+        purchases: countAction(r.actions, PURCHASE, "purchase"),
+        purchaseValue: countAction(r.action_values, PURCHASE, "purchase"),
+        addToCarts: countAction(r.actions, ADD_TO_CART, "add_to_cart"),
+        checkoutsInitiated: countAction(r.actions, CHECKOUT, "checkout"),
       });
     }
     url = json.paging?.next;
@@ -107,4 +110,12 @@ export async function fetchMetaAdAccountCurrency(accessToken: string, accountId:
   if (!res.ok) throw new Error(`Meta account currency lookup failed: ${res.status} ${await res.text()}`);
   const json: { currency?: string } = await res.json();
   return json.currency ?? "USD";
+}
+
+/** The timezone the account's reporting days are cut in. */
+export async function fetchMetaAdAccountTimezone(accessToken: string, accountId: string): Promise<string | null> {
+  const res = await fetch(`${GRAPH_BASE}/${accountId}?fields=timezone_name&access_token=${encodeURIComponent(accessToken)}`);
+  if (!res.ok) throw new Error(`Meta account timezone lookup failed: ${res.status}`);
+  const json: { timezone_name?: string } = await res.json();
+  return json.timezone_name ?? null;
 }

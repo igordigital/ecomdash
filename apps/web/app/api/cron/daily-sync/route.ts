@@ -22,6 +22,7 @@
  */
 
 import { NextResponse, type NextRequest } from "next/server";
+import { runDailyReports } from "@/lib/daily-report-runner";
 import { runDailySync } from "@/lib/daily-sync-runner";
 
 export async function POST(request: NextRequest): Promise<NextResponse> {
@@ -40,6 +41,15 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     })
     .catch((err) => {
       console.error("[cron/daily-sync] Fatal error", err);
+    })
+    // Reports go out even if the sync blew up: the agency copy then says what is
+    // missing, and the client copy is held.
+    .then(() => runDailyReports())
+    .then((outcomes) => {
+      console.log("[cron/daily-sync] email reports", outcomes);
+    })
+    .catch((err) => {
+      console.error("[cron/daily-sync] Email reports failed", err);
     });
 
   return NextResponse.json({ started: true });

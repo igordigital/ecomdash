@@ -161,7 +161,7 @@ export default async function ClientDetailPage({ params }: { params: Promise<{ i
 
       <div className="mt-4">
         <Card
-          title="Daily email report"
+          title="eComm Report (daily email)"
           subtitle="Yesterday's numbers, emailed after the daily sync. Your copy is sent for every active client. The client's copy is held back whenever data is missing."
         >
           <ReportControl

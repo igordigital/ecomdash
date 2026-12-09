@@ -24,8 +24,8 @@ import { addDays, type ResolvedRange } from "./range";
 
 export interface Compared {
   value: number | null;
-  /** Same weekday one week earlier: the fair comparison when weekdays differ a lot. */
-  lastWeek: number | null;
+  /** The day before the report date. */
+  dayBefore: number | null;
   /** Daily average of the 7 days before the report date. */
   avg7: number | null;
 }
@@ -36,6 +36,21 @@ export interface ReportChannel {
   spendLastWeek: number;
   clicks: number;
   cpc: number;
+}
+
+export interface ProductRow {
+  name: string;
+  units: number;
+  revenue: number;
+}
+
+export interface ProductMove extends ProductRow {
+  /** Revenue in the 7 days before the last 7. */
+  previousRevenue: number;
+  /** Revenue change in money; ranking uses this, so a tiny base can't top the list on percentage alone. */
+  change: number;
+  /** Null for a product with no sales in the earlier week. */
+  changePct: number | null;
 }
 
 export interface ReportDay {
@@ -60,9 +75,17 @@ export interface ReportModel {
   channels: ReportChannel[];
   /** GA4 website sessions. Traffic only: no revenue or purchase figure from GA4 or an ad platform is ever reported. */
   sessions: Compared | null;
+  /** The last 5 days, oldest first, ending on the report date. */
   week: ReportDay[];
-  monthToDate: { spend: number; revenue: number | null; mer: number | null; runRate: RunRate };
-  topProducts: { name: string; units: number; revenue: number }[];
+  monthToDate: { spend: number; revenue: number | null; runRate: RunRate };
+  products: {
+    yesterday: ProductRow[];
+    monthToDate: ProductRow[];
+    /** Biggest revenue gains, last 7 days vs the 7 before. */
+    trending: ProductMove[];
+    /** Biggest revenue losses over the same two weeks. */
+    dropping: ProductMove[];
+  };
   /** Missing data that makes the numbers wrong. While non-empty, the client's copy is held. */
   blocking: string[];
   /** Things worth the agency's attention that don't stop the send. Never shown to the client. */
@@ -165,33 +188,75 @@ async function findUnfinishedMetaDay(client: AdminClient, date: string): Promise
 /** Store line items are per size/colour variation ("Model - 42-5"); drop that suffix so one model counts once. */
 const baseProductName = (name: string) => name.replace(/\s+-\s+(?:(?!\s-\s).)*$/, "").trim() || name;
 
-async function topProductsFor(clientId: string, date: string) {
+/**
+ * Store lines that are fees, not merchandise. They are real revenue, so every
+ * revenue total still includes them, but they would crowd real products out of
+ * the rankings. Exact names, so a real product can never be caught by accident.
+ */
+const NOT_PRODUCTS = new Set(["תשלום איסופים"]); // Sneakers Online: a fixed 39 pickup fee
+
+/** Revenue and units per product model (size variations combined) over a date range. */
+async function productSales(clientId: string, start: string, end: string): Promise<Map<string, ProductRow>> {
   const { rows } = await sql<{ product_name: string; units: string; revenue: string }>`
     select product_name, sum(units) as units, sum(revenue) as revenue
     from fact_order_items
-    where client_id = ${clientId}::uuid and order_date = ${date}::date
+    where client_id = ${clientId}::uuid and order_date between ${start}::date and ${end}::date
     group by product_name
   `.execute(getDb());
 
-  const byModel = new Map<string, { name: string; units: number; revenue: number }>();
+  const byModel = new Map<string, ProductRow>();
   for (const row of rows) {
+    if (NOT_PRODUCTS.has(row.product_name.trim())) continue;
     const name = baseProductName(row.product_name);
     const entry = byModel.get(name) ?? { name, units: 0, revenue: 0 };
     entry.units += Number(row.units);
     entry.revenue += Number(row.revenue);
     byModel.set(name, entry);
   }
-  return [...byModel.values()].sort((a, b) => b.revenue - a.revenue).slice(0, 5);
+  return byModel;
+}
+
+const topByRevenue = (sales: Map<string, ProductRow>, n: number) =>
+  [...sales.values()].sort((a, b) => b.revenue - a.revenue).slice(0, n);
+
+async function productReport(clientId: string, date: string, monthStart: string): Promise<ReportModel["products"]> {
+  const yesterday = await productSales(clientId, date, date);
+  const monthToDate = await productSales(clientId, monthStart, date);
+  const lastSeven = await productSales(clientId, addDays(date, -6), date);
+  const priorSeven = await productSales(clientId, addDays(date, -13), addDays(date, -7));
+
+  const moves: ProductMove[] = [];
+  for (const name of new Set([...lastSeven.keys(), ...priorSeven.keys()])) {
+    const now = lastSeven.get(name);
+    const before = priorSeven.get(name)?.revenue ?? 0;
+    const revenue = now?.revenue ?? 0;
+    moves.push({
+      name,
+      units: now?.units ?? 0,
+      revenue,
+      previousRevenue: before,
+      change: revenue - before,
+      changePct: before > 0 ? (revenue - before) / before : null,
+    });
+  }
+
+  return {
+    yesterday: topByRevenue(yesterday, 15),
+    monthToDate: topByRevenue(monthToDate, 15),
+    trending: moves.filter((m) => m.change > 0).sort((a, b) => b.change - a.change).slice(0, 5),
+    dropping: moves.filter((m) => m.change < 0).sort((a, b) => a.change - b.change).slice(0, 5),
+  };
 }
 
 export async function buildReport(client: AdminClient): Promise<ReportModel> {
   const date = getLatestDate(client.timezone);
   const lastWeekDate = addDays(date, -7);
+  const dayBeforeDate = addDays(date, -1);
   const monthStart = `${date.slice(0, 7)}-01`;
   const monthDays = Number(date.slice(8, 10));
   const hasStore = client.store !== null;
 
-  // Eight days: the report date plus the 7 before it, which covers both comparisons.
+  // Eight days: the report date plus the 7 before it, which covers the day-before and 7-day-average comparisons.
   const eight = span(lastWeekDate, date, 8);
   const money = await getMerSeries(client.id, eight);
   const store = hasStore ? (await getStoreKpis(client.id, eight)).daily : [];
@@ -203,7 +268,7 @@ export async function buildReport(client: AdminClient): Promise<ReportModel> {
     orders: hasStore ? (store.find((s) => s.date === m.date)?.orders ?? 0) : null,
   }));
   const today = days.find((d) => d.date === date)!;
-  const lastWeek = days.find((d) => d.date === lastWeekDate)!;
+  const dayBefore = days.find((d) => d.date === dayBeforeDate)!;
   const prior = days.filter((d) => d.date < date);
 
   const priorSpend = sum(prior.map((d) => d.spend));
@@ -211,7 +276,7 @@ export async function buildReport(client: AdminClient): Promise<ReportModel> {
   const priorOrders = sum(prior.map((d) => d.orders ?? 0));
   const compared = (pick: (d: ReportDay) => number | null, avg7: number | null): Compared => ({
     value: pick(today),
-    lastWeek: pick(lastWeek),
+    dayBefore: pick(dayBefore),
     avg7,
   });
   const onlyStore = (n: number | null) => (hasStore ? n : null);
@@ -246,9 +311,9 @@ export async function buildReport(client: AdminClient): Promise<ReportModel> {
   const notes: string[] = [];
   if (client.ga4) {
     const day = await getTrafficEcommerceSummary(client.id, span(date, date, 1));
-    const week = await getTrafficEcommerceSummary(client.id, span(lastWeekDate, lastWeekDate, 1));
+    const prev = await getTrafficEcommerceSummary(client.id, span(dayBeforeDate, dayBeforeDate, 1));
     const before = await getTrafficEcommerceSummary(client.id, span(lastWeekDate, addDays(date, -1), 7));
-    sessions = { value: day.sessions, lastWeek: week.sessions, avg7: before.sessions / 7 };
+    sessions = { value: day.sessions, dayBefore: prev.sessions, avg7: before.sessions / 7 };
     // GA4 purchases are never reported; they are only used here as a tracking health check.
     const ga4Purchases = before.transactions + day.transactions;
     const storeOrders = priorOrders + (today.orders ?? 0);
@@ -264,7 +329,9 @@ export async function buildReport(client: AdminClient): Promise<ReportModel> {
   const mtdRevenue = hasStore ? (await getStoreKpis(client.id, span(monthStart, date, monthDays))).cur.revenue : null;
   const mtdSpend = runRate.total.monthToDateSpend;
 
-  const blocking = await findDataGaps(client, monthStart < lastWeekDate ? monthStart : lastWeekDate, date);
+  // The trending/dropping products compare two full weeks, so a gap anywhere in the last 14 days matters.
+  const windowStart = addDays(date, -13);
+  const blocking = await findDataGaps(client, monthStart < windowStart ? monthStart : windowStart, date);
   const unfinished = await findUnfinishedMetaDay(client, date);
   if (unfinished) blocking.push(unfinished);
 
@@ -290,14 +357,11 @@ export async function buildReport(client: AdminClient): Promise<ReportModel> {
     headline,
     channels,
     sessions,
-    week: days.filter((d) => d.date > lastWeekDate),
-    monthToDate: {
-      spend: mtdSpend,
-      revenue: mtdRevenue,
-      mer: mtdRevenue === null ? null : ratio(mtdRevenue, mtdSpend),
-      runRate,
-    },
-    topProducts: hasStore ? await topProductsFor(client.id, date) : [],
+    week: days.filter((d) => d.date > addDays(date, -5)),
+    monthToDate: { spend: mtdSpend, revenue: mtdRevenue, runRate },
+    products: hasStore
+      ? await productReport(client.id, date, monthStart)
+      : { yesterday: [], monthToDate: [], trending: [], dropping: [] },
     blocking,
     notes,
     siteReliable,

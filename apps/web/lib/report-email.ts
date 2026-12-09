@@ -10,7 +10,7 @@
  */
 
 import { fmtNum, makeCurrencyFormatters } from "./format";
-import type { Compared, ReportModel } from "./report-data";
+import type { Compared, ProductMove, ProductRow, ReportModel } from "./report-data";
 
 export type Audience = "agency" | "client";
 
@@ -60,7 +60,7 @@ export function renderReport(model: ReportModel, audience: Audience, dashboardUr
   const metric = (label: string, c: Compared, fmt: (n: number | null) => string, goodWhen: "up" | "neutral" = "up") => [
     label,
     `<b>${fmt(c.value)}</b>`,
-    delta(c.value, c.lastWeek, goodWhen),
+    delta(c.value, c.dayBefore, goodWhen),
     delta(c.value, c.avg7, goodWhen),
   ];
 
@@ -91,7 +91,7 @@ export function renderReport(model: ReportModel, audience: Audience, dashboardUr
     );
   }
 
-  const compareHead = ["", "Yesterday", "vs last week", "vs 7-day avg"];
+  const compareHead = ["", "Yesterday", "vs day before", "vs 7-day avg"];
   parts.push(section("Yesterday at a glance", table(compareHead, headlineRows)));
 
   if (model.channels.length > 0) {
@@ -108,7 +108,7 @@ export function renderReport(model: ReportModel, audience: Audience, dashboardUr
 
   parts.push(
     section(
-      "Last 7 days",
+      "Last 5 days",
       model.hasStore
         ? table(
             ["Day", "Revenue", "Orders", "Ad spend", "MER"],
@@ -131,7 +131,6 @@ export function renderReport(model: ReportModel, audience: Audience, dashboardUr
   const run = mtd.runRate.total;
   const mtdRows = [
     ["Ad spend so far", money(mtd.spend)],
-    ["Projected month-end spend", money(run.projectedSpend)],
     ["Last month's spend", money(run.lastMonthSpend)],
   ];
   if (mtd.runRate.budget) {
@@ -139,26 +138,39 @@ export function renderReport(model: ReportModel, audience: Audience, dashboardUr
     mtdRows.push(["Monthly budget", money(b.amount)]);
     mtdRows.push(["Budget used", `${(b.pctSpent * 100).toFixed(0)}% (day ${run.dayOfMonth} of ${run.daysInMonth})`]);
   }
-  if (model.hasStore) {
-    mtdRows.push(["Net revenue so far", money(mtd.revenue)]);
-    mtdRows.push(["MER so far", times(mtd.mer)]);
-  }
+  if (model.hasStore) mtdRows.push(["Net revenue so far", money(mtd.revenue)]);
   parts.push(section("Month to date", table(["", ""], mtdRows)));
 
-  if (model.topProducts.length > 0) {
-    parts.push(
-      section(
-        "Top products yesterday",
-        table(
-          ["Product (sizes combined)", "Units", "Revenue"],
-          model.topProducts.map((p) => [`<span dir="auto">${esc(p.name)}</span>`, count(p.units), money(p.revenue)]),
-        ),
-      ),
+  const productName = (name: string) => `<span dir="auto">${esc(name)}</span>`;
+  const topTable = (rows: ProductRow[]) =>
+    table(
+      ["Product (sizes combined)", "Units", "Revenue"],
+      rows.map((p) => [productName(p.name), count(p.units), money(p.revenue)]),
     );
+  const moveTable = (rows: ProductMove[]) =>
+    table(
+      ["Product (sizes combined)", "Last 7 days", "Week before", "Change"],
+      rows.map((p) => [
+        productName(p.name),
+        money(p.revenue),
+        money(p.previousRevenue),
+        `<span style="color:${p.change > 0 ? GOOD : BAD}">${p.change > 0 ? "+" : "−"}${money(Math.abs(p.change))}${
+          p.changePct === null ? " (new)" : ` (${p.changePct > 0 ? "+" : ""}${(p.changePct * 100).toFixed(0)}%)`
+        }</span>`,
+      ]),
+    );
+  const pr = model.products;
+  if (pr.yesterday.length > 0) parts.push(section("Top 15 products yesterday", topTable(pr.yesterday)));
+  if (pr.monthToDate.length > 0) parts.push(section("Top 15 products month to date", topTable(pr.monthToDate)));
+  if (pr.trending.length > 0) {
+    parts.push(section("Trending up: biggest revenue growth, last 7 days vs the 7 before", moveTable(pr.trending)));
+  }
+  if (pr.dropping.length > 0) {
+    parts.push(section("Dropping: biggest revenue decline, last 7 days vs the 7 before", moveTable(pr.dropping)));
   }
 
   const footnotes = [
-    model.hasStore ? "Revenue is store net revenue. MER = store net revenue ÷ total ad spend." : "",
+    model.hasStore ? "Revenue is store net revenue. MER = store net revenue ÷ total ad spend. Product figures are line-item sales." : "",
     showSessions ? "Sessions for the latest day can still rise as Google finishes processing." : "",
   ]
     .filter(Boolean)
@@ -169,7 +181,7 @@ export function renderReport(model: ReportModel, audience: Audience, dashboardUr
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr><td align="center" style="padding:16px 8px">
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:640px;background:#ffffff;border-radius:8px">
 <tr><td style="padding:24px">
-<div style="font-size:11px;color:${MUTED}">The Lean Commerce Data Room (beta)</div>
+<div style="font-size:11px;color:${MUTED}">eComm Report</div>
 <h1 style="margin:4px 0 0;font-size:20px">${esc(model.clientName)} · ${longDate(model.date)}</h1>
 ${parts.join("\n")}
 <p style="margin:24px 0 0"><a href="${esc(dashboardUrl)}" style="display:inline-block;background:#0f172a;color:#ffffff;text-decoration:none;padding:9px 16px;border-radius:6px;font-size:13px">Open the dashboard</a></p>
@@ -182,7 +194,7 @@ ${parts.join("\n")}
   const flag = audience === "agency" && model.blocking.length > 0 ? "[Check data] " : "";
 
   const text = [
-    `${model.clientName}, ${longDate(model.date)}`,
+    `eComm Report: ${model.clientName}, ${longDate(model.date)}`,
     ...(audience === "agency" ? [...model.blocking, ...model.notes] : []),
     ...(model.hasStore
       ? [`Net revenue: ${money(h.revenue.value)}`, `Orders: ${count(h.orders.value)}`, `MER: ${times(h.mer.value)}`]
@@ -192,5 +204,5 @@ ${parts.join("\n")}
     `Dashboard: ${dashboardUrl}`,
   ].join("\n");
 
-  return { subject: `${flag}${model.clientName} · ${longDate(model.date)}: ${lead}`, html, text };
+  return { subject: `${flag}eComm Report · ${model.clientName} · ${longDate(model.date)}: ${lead}`, html, text };
 }

@@ -20,7 +20,7 @@ export async function sendEmail(to: string, email: RenderedEmail): Promise<void>
     headers: { Authorization: `Bearer ${process.env.SENDGRID_API_KEY}`, "Content-Type": "application/json" },
     body: JSON.stringify({
       personalizations: [{ to: [{ email: to }] }],
-      from: { email: process.env.REPORT_FROM_EMAIL, name: process.env.REPORT_FROM_NAME || "The Lean Commerce Data Room" },
+      from: { email: process.env.REPORT_FROM_EMAIL, name: process.env.REPORT_FROM_NAME || "eComm Report" },
       subject: email.subject,
       content: [
         { type: "text/plain", value: email.text },

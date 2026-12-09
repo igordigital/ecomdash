@@ -8,7 +8,7 @@
  */
 
 import { sql } from "kysely";
-import { getAgencyIntegrations, getMetaAccessToken, type AdminClient } from "./admin-store";
+import { getMetaAccessToken, type AdminClient } from "./admin-store";
 import {
   getLatestDate,
   getMerSeries,
@@ -88,8 +88,6 @@ export interface ReportModel {
   };
   /** Missing data that makes the numbers wrong. While non-empty, the client's copy is held. */
   blocking: string[];
-  /** Things worth the agency's attention that don't stop the send. Never shown to the client. */
-  notes: string[];
   /** False when GA4 clearly disagrees with the store; the client copy then omits sessions. */
   siteReliable: boolean;
 }
@@ -308,20 +306,17 @@ export async function buildReport(client: AdminClient): Promise<ReportModel> {
 
   let sessions: Compared | null = null;
   let siteReliable = true;
-  const notes: string[] = [];
   if (client.ga4) {
     const day = await getTrafficEcommerceSummary(client.id, span(date, date, 1));
     const prev = await getTrafficEcommerceSummary(client.id, span(dayBeforeDate, dayBeforeDate, 1));
     const before = await getTrafficEcommerceSummary(client.id, span(lastWeekDate, addDays(date, -1), 7));
     sessions = { value: day.sessions, dayBefore: prev.sessions, avg7: before.sessions / 7 };
-    // GA4 purchases are never reported; they are only used here as a tracking health check.
+    // GA4 purchases are never reported; they are only a tracking health check. When GA4 clearly
+    // disagrees with the store, sessions are left out of the client's copy.
     const ga4Purchases = before.transactions + day.transactions;
     const storeOrders = priorOrders + (today.orders ?? 0);
     if (hasStore && storeOrders >= 20 && ga4Purchases < storeOrders * 0.2) {
       siteReliable = false;
-      notes.push(
-        `GA4 recorded ${ga4Purchases} purchases over 8 days against ${storeOrders} store orders. Check the GA4 tracking. Sessions are left out of the client's copy.`,
-      );
     }
   }
 
@@ -334,20 +329,6 @@ export async function buildReport(client: AdminClient): Promise<ReportModel> {
   const blocking = await findDataGaps(client, monthStart < windowStart ? monthStart : windowStart, date);
   const unfinished = await findUnfinishedMetaDay(client, date);
   if (unfinished) blocking.push(unfinished);
-
-  if (!runRate.budget) notes.push("No monthly ad budget is set, so budget pacing is not shown.");
-  if (!hasStore) notes.push("No store is connected, so this report has no revenue, orders or MER.");
-  if (client.meta) {
-    const { meta } = await getAgencyIntegrations();
-    const daysLeft = meta.expiresAt ? Math.ceil((new Date(meta.expiresAt).getTime() - Date.now()) / 86_400_000) : null;
-    if (daysLeft !== null && daysLeft <= 14) {
-      notes.push(
-        daysLeft < 0
-          ? "The Meta connection has expired. Reconnect it on Admin → Integrations."
-          : `The Meta connection expires in ${daysLeft} day(s). Reconnect it on Admin → Integrations.`,
-      );
-    }
-  }
 
   return {
     clientName: client.name,
@@ -363,7 +344,6 @@ export async function buildReport(client: AdminClient): Promise<ReportModel> {
       ? await productReport(client.id, date, monthStart)
       : { yesterday: [], monthToDate: [], trending: [], dropping: [] },
     blocking,
-    notes,
     siteReliable,
   };
 }

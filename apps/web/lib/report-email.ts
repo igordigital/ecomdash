@@ -79,15 +79,10 @@ export function renderReport(model: ReportModel, audience: Audience, dashboardUr
 
   const parts: string[] = [];
 
-  if (audience === "agency" && (model.blocking.length > 0 || model.notes.length > 0)) {
-    const urgent = model.blocking.length > 0;
-    const items = [...model.blocking, ...model.notes].map((n) => `<li style="margin:3px 0">${esc(n)}</li>`).join("");
+  if (audience === "agency" && model.blocking.length > 0) {
+    const items = model.blocking.map((n) => `<li style="margin:3px 0">${esc(n)}</li>`).join("");
     parts.push(
-      `<div style="margin-top:16px;padding:10px 14px;border:1px solid ${urgent ? "#fca5a5" : "#fcd34d"};background:${
-        urgent ? "#fef2f2" : "#fffbeb"
-      };border-radius:6px;font-size:12px;color:#334155"><b>${
-        urgent ? "Data is incomplete. The client's copy is held until this is fixed." : "Notes for you (not sent to the client)"
-      }</b><ul style="margin:6px 0 0;padding-left:18px">${items}</ul></div>`,
+      `<div style="margin-top:16px;padding:10px 14px;border:1px solid #fca5a5;background:#fef2f2;border-radius:6px;font-size:12px;color:#334155"><b>Data is incomplete. The client's copy is held until this is fixed.</b><ul style="margin:6px 0 0;padding-left:18px">${items}</ul></div>`,
     );
   }
 
@@ -195,7 +190,7 @@ ${parts.join("\n")}
 
   const text = [
     `eComm Report: ${model.clientName}, ${longDate(model.date)}`,
-    ...(audience === "agency" ? [...model.blocking, ...model.notes] : []),
+    ...(audience === "agency" ? model.blocking : []),
     ...(model.hasStore
       ? [`Net revenue: ${money(h.revenue.value)}`, `Orders: ${count(h.orders.value)}`, `MER: ${times(h.mer.value)}`]
       : []),

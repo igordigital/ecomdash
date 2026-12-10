@@ -162,7 +162,7 @@ export default async function ClientDetailPage({ params }: { params: Promise<{ i
       <div className="mt-4">
         <Card
           title="eComm Report (daily email)"
-          subtitle="Yesterday's numbers, emailed after the daily sync. Your copy is sent for every active client. The client's copy is held back whenever data is missing."
+          subtitle="Yesterday's numbers, emailed after the daily sync. Your copy is sent for every active client. The client's copy waits until the data is complete (an ad account on US time finishes its day at 10:00 Israel time), then goes out automatically."
         >
           <ReportControl
             clientId={client.id}

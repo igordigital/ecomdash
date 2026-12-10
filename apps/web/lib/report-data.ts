@@ -183,6 +183,27 @@ async function findUnfinishedMetaDay(client: AdminClient, date: string): Promise
   return `Meta spend for ${shortDate(date)} is partial: the ad account runs on ${timezone} time and that day had not ended when it was pulled. Pull Meta again, or schedule the daily sync later.`;
 }
 
+/**
+ * True when the report date's Meta spend was pulled before the ad account's
+ * own day ended, and that day has ended by now: a fresh pull will be complete.
+ */
+export async function metaDayReadyForRepull(client: AdminClient, date: string): Promise<boolean> {
+  if (client.meta?.status !== "connected") return false;
+  const accessToken = await getMetaAccessToken();
+  if (!accessToken) return false;
+  const timezone = await fetchMetaAdAccountTimezone(accessToken, client.meta.accountId).catch(() => null);
+  if (!timezone) return false;
+
+  const { rows } = await sql<{ finished_at: Date | null }>`
+    select max(finished_at) as finished_at from ingest_jobs
+    where client_id = ${client.id}::uuid and source = 'meta' and date = ${date}::date and status = 'succeeded'
+  `.execute(getDb());
+  const dayIn = (at: Date) => new Intl.DateTimeFormat("en-CA", { timeZone: timezone }).format(at);
+  const pulledAt = rows[0]?.finished_at;
+  const pulledTooEarly = !pulledAt || dayIn(new Date(pulledAt)) <= date;
+  return pulledTooEarly && dayIn(new Date()) > date;
+}
+
 /** Store line items are per size/colour variation ("Model - 42-5"); drop that suffix so one model counts once. */
 const baseProductName = (name: string) => name.replace(/\s+-\s+(?:(?!\s-\s).)*$/, "").trim() || name;
 

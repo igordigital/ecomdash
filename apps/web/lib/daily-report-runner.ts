@@ -6,9 +6,11 @@
  */
 
 import { sql } from "kysely";
-import { getClient, getClients, getUsers, type AdminClient } from "./admin-store";
+import { getClient, getClients, getUsers, startBackfill, type AdminClient } from "./admin-store";
 import { getDb } from "./db";
-import { buildReport, type ReportModel } from "./report-data";
+import { buildReport, metaDayReadyForRepull, type ReportModel } from "./report-data";
+import { getLatestDate } from "./dashboard-data";
+import { runPendingMetaJobs } from "./meta-ingest";
 import { renderReport, type Audience } from "./report-email";
 import { missingMailConfig, sendEmail } from "./sendgrid";
 
@@ -104,14 +106,14 @@ async function deliver(client: AdminClient, model: ReportModel, audience: Audien
   }
 }
 
-export async function sendClientReport(clientId: string): Promise<ReportOutcome> {
+export async function sendClientReport(clientId: string, prebuilt?: ReportModel): Promise<ReportOutcome> {
   const client = await getClient(clientId);
   if (!client) throw new Error("Client not found.");
   const missing = missingMailConfig();
   if (missing.length > 0) throw new Error(`Email is not configured: set ${missing.join(" and ")} in Railway.`);
 
   const outcome: ReportOutcome = { client: client.name, sent: [], held: [], alreadySent: [], failed: [] };
-  const model = await buildReport(client);
+  const model = prebuilt ?? (await buildReport(client));
   const agency = await getAgencyRecipients();
   for (const recipient of agency) await deliver(client, model, "agency", recipient, outcome);
 
@@ -141,6 +143,55 @@ export async function runDailyReports(): Promise<ReportOutcome[]> {
     } catch (err) {
       // One client's broken report must not stop the others.
       console.error(`[daily-report] ${client.name} failed`, err);
+    }
+  }
+  return outcomes;
+}
+
+/**
+ * Client copies held at the 06:00 run, usually because an ad account on a
+ * timezone behind Israel (Sneakers' Meta runs on Los Angeles time, whose day
+ * ends at 10:00 Israel time) hadn't finished the day yet. Runs every few
+ * minutes from instrumentation.ts: once that day has ended it re-pulls Meta,
+ * sends the client their copy, and sends the agency an "[Updated]" copy so
+ * you always see exactly what the client got.
+ *
+ * Only today's report (the client's latest complete day) is retried, so a
+ * report that never resolves is never sent a day late.
+ */
+export async function retryHeldReports(): Promise<ReportOutcome[]> {
+  if (missingMailConfig().length > 0) return [];
+  const held = await getDb()
+    .selectFrom("report_sends")
+    .select(["client_id", "report_date"])
+    .distinct()
+    .where("status", "=", "held")
+    .where(sql<boolean>`updated_at > now() - interval '2 days'`)
+    .execute();
+
+  const outcomes: ReportOutcome[] = [];
+  for (const { client_id, report_date } of held) {
+    try {
+      const client = await getClient(client_id);
+      if (!client || client.status !== "active" || getLatestDate(client.timezone) !== report_date) continue;
+
+      if (await metaDayReadyForRepull(client, report_date)) {
+        await startBackfill(client.id, ["meta"], { start: report_date, end: report_date });
+        await runPendingMetaJobs(client.id);
+      }
+      const model = await buildReport(client);
+      if (model.blocking.length > 0) continue; // Still incomplete: stays held, checked again next time.
+
+      const outcome = await sendClientReport(client.id, model);
+      if (outcome.sent.length > 0) {
+        const email = renderReport(model, "agency", dashboardUrl());
+        for (const recipient of await getAgencyRecipients()) {
+          await sendEmail(recipient, { ...email, subject: `[Updated] ${email.subject}` });
+        }
+      }
+      outcomes.push(outcome);
+    } catch (err) {
+      console.error(`[daily-report] retry for client ${client_id} failed`, err);
     }
   }
   return outcomes;
